@@ -138,13 +138,77 @@ export interface RiskAssessmentRecord {
   assessedAt: string;
 }
 
+export interface MarketAnomalyAlert {
+  alertId: string;
+  eventId: string;
+  symbol: string;
+  anomalyType: string;
+  observedPrice: number;
+  historicalBaseline: number;
+  zScore: number | null;
+  deviationPct: number | null;
+  observedVolume: number | null;
+  baselineVolume: number | null;
+  severity: 'LOW' | 'MEDIUM' | 'HIGH';
+  timestamp: string;
+  explanation: string;
+}
+
+export interface SectorAllocationItem {
+  sector: string;
+  value: number;
+  weightPct: number;
+}
+
+export interface StockExposureItem {
+  symbol: string;
+  sector: string;
+  quantity: number;
+  invested: number;
+  currentValue: number;
+  weightPct: number;
+  accountWeightPct: number | null;
+  unrealizedPnl: number;
+  unrealizedPnlPercent: number;
+  volatilityPct: number | null;
+  riskContributionPct: number;
+}
+
+export interface PortfolioRiskIndicator {
+  code: string;
+  severity: 'LOW' | 'MEDIUM' | 'HIGH';
+  message: string;
+}
+
 export interface PortfolioInsights {
+  userId?: string | null;
+  dataSource?: string;
+  totalPortfolioValue?: number;
+  holdingsValue?: number;
+  cashBalance?: number | null;
+  totalInvested?: number;
+  unrealizedPnl?: number;
+  unrealizedPnlPercent?: number;
+  assetAllocation?: {
+    equitiesPct: number;
+    cashPct: number | null;
+  };
+  sectorConcentration?: SectorAllocationItem[];
   diversificationScore: number;
+  effectivePositions?: number;
   concentrationRisk: 'NONE' | 'LOW' | 'MEDIUM' | 'HIGH';
   topHoldingSymbol: string | null;
   topHoldingWeightPct: number;
+  stockExposure?: StockExposureItem[];
+  historicalVolatilityPct?: number | null;
+  recentVolatilityPct?: number | null;
+  volatilityTrend?: string | null;
+  maxDrawdownPct?: number | null;
+  riskIndicators?: PortfolioRiskIndicator[];
   insights: string[];
   recommendations: string[];
+  unavailableInputs?: string[];
+  assumptions?: string[];
 }
 
 export interface ServiceHealthItem {

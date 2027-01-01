@@ -8,10 +8,12 @@ import { PortfolioView } from './components/PortfolioView';
 import { OrdersView } from './components/OrdersView';
 import { AddFundsModal } from './components/AddFundsModal';
 import { ServicesStatusModal } from './components/ServicesStatusModal';
+import { MarketAnomaliesPanel } from './components/MarketAnomaliesPanel';
 import { useMarketStream } from './hooks/useMarketStream';
 import { api, ApiError } from './services/api';
 import type {
   AuthResponse,
+  MarketAnomalyAlert,
   NotificationItem,
   Order,
   OrderType,
@@ -34,6 +36,7 @@ export function App() {
   const [portfolio, setPortfolio] = useState<Portfolio | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
   const [assessments, setAssessments] = useState<RiskAssessmentRecord[]>([]);
+  const [marketAlerts, setMarketAlerts] = useState<MarketAnomalyAlert[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [servicesHealth, setServicesHealth] = useState<ServiceHealthItem[]>([]);
   const [checkingHealth, setCheckingHealth] = useState(false);
@@ -71,6 +74,15 @@ export function App() {
       setServicesHealth(res);
     } finally {
       setCheckingHealth(false);
+    }
+  }, []);
+
+  const refreshMarketAlerts = useCallback(async (authToken: string) => {
+    try {
+      const list = await api.getMarketAnomalies(authToken, undefined, 20);
+      setMarketAlerts(list);
+    } catch {
+      // ignore if AI service temporarily offline
     }
   }, []);
 
@@ -115,10 +127,15 @@ export function App() {
     if (token) {
       refreshAccountData(token);
       refreshServicesHealth();
+      refreshMarketAlerts(token);
       const healthTimer = window.setInterval(refreshServicesHealth, 15000);
-      return () => window.clearInterval(healthTimer);
+      const anomalyTimer = window.setInterval(() => refreshMarketAlerts(token), 6000);
+      return () => {
+        window.clearInterval(healthTimer);
+        window.clearInterval(anomalyTimer);
+      };
     }
-  }, [token, refreshAccountData, refreshServicesHealth]);
+  }, [token, refreshAccountData, refreshServicesHealth, refreshMarketAlerts]);
 
   const {
     stocks,
@@ -240,27 +257,34 @@ export function App() {
         )}
 
         {activeTab === 'terminal' && (
-          <div className="terminal-grid">
-            <Watchlist
-              stocks={stocks}
+          <>
+            <div className="terminal-grid">
+              <Watchlist
+                stocks={stocks}
+                selectedSymbol={selectedSymbol}
+                flashes={flashes}
+                onSelectSymbol={setSelectedSymbol}
+              />
+              <PriceChart
+                stock={activeStock}
+                metadata={metadataMap[selectedSymbol]}
+                history={history[selectedSymbol] ?? []}
+              />
+              <OrderTicket
+                token={token}
+                stock={activeStock}
+                cashBalance={user?.walletBalance ?? 0}
+                holding={activeHolding}
+                totalPortfolioValue={portfolio?.currentValue ?? 0}
+                onSubmitOrder={handlePlaceOrder}
+              />
+            </div>
+            <MarketAnomaliesPanel
+              alerts={marketAlerts}
               selectedSymbol={selectedSymbol}
-              flashes={flashes}
-              onSelectSymbol={setSelectedSymbol}
+              onRefresh={() => token && refreshMarketAlerts(token)}
             />
-            <PriceChart
-              stock={activeStock}
-              metadata={metadataMap[selectedSymbol]}
-              history={history[selectedSymbol] ?? []}
-            />
-            <OrderTicket
-              token={token}
-              stock={activeStock}
-              cashBalance={user?.walletBalance ?? 0}
-              holding={activeHolding}
-              totalPortfolioValue={portfolio?.currentValue ?? 0}
-              onSubmitOrder={handlePlaceOrder}
-            />
-          </div>
+          </>
         )}
 
         {activeTab === 'portfolio' && (

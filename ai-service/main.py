@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Optional
 
+import requests
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -15,14 +16,20 @@ if SERVICE_DIR not in sys.path:
 from config import settings  # noqa: E402
 from engine import RiskAssessmentEngine  # noqa: E402
 from kafka_worker import KafkaRiskWorker  # noqa: E402
+from market_anomaly import MarketAnomalyDetector  # noqa: E402
 from model import IsolationForestRiskModel  # noqa: E402
+from portfolio_intel import PortfolioIntelligenceAnalyzer  # noqa: E402
 from storage import RiskStorage  # noqa: E402
 
 
 storage = RiskStorage(settings.db_path)
 ml_model = IsolationForestRiskModel(settings.model_path)
 engine = RiskAssessmentEngine(settings=settings, storage=storage, ml_model=ml_model)
-kafka_worker = KafkaRiskWorker(settings=settings, engine=engine)
+market_detector = MarketAnomalyDetector(settings=settings, storage=storage)
+portfolio_analyzer = PortfolioIntelligenceAnalyzer(settings=settings, storage=storage)
+kafka_worker = KafkaRiskWorker(
+    settings=settings, engine=engine, market_detector=market_detector
+)
 
 
 @asynccontextmanager
@@ -35,8 +42,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="FinPulse AI Risk & Fraud Detection Service",
-    version="2.0.0",
+    title="FinPulse AI Risk, Market Anomaly & Portfolio Intelligence Service",
+    version="2.1.0",
     lifespan=lifespan,
 )
 
@@ -75,19 +82,32 @@ class OrderPreviewRequest(BaseModel):
     lowPrice: Optional[float] = None
 
 
+class MarketTickRequest(BaseModel):
+    eventId: Optional[str] = None
+    symbol: str
+    price: float = Field(gt=0)
+    volume: Optional[float] = Field(default=None, ge=0)
+    open: Optional[float] = None
+    high: Optional[float] = None
+    low: Optional[float] = None
+    timestamp: Optional[str] = None
+
+
 class HoldingInput(BaseModel):
     symbol: str
     quantity: int
     currentValue: float
     invested: float
-    pnlPercent: float = 0.0
+    pnl: Optional[float] = None
+    pnlPercent: Optional[float] = None
 
 
 class PortfolioInsightsRequest(BaseModel):
-    cashBalance: float = 0.0
-    totalInvested: float = 0.0
-    currentValue: float = 0.0
-    holdings: List[HoldingInput] = []
+    userId: Optional[str] = None
+    cashBalance: Optional[float] = None
+    totalInvested: Optional[float] = None
+    currentValue: Optional[float] = None
+    holdings: Optional[List[HoldingInput]] = None
 
 
 @app.get("/health")
@@ -100,11 +120,17 @@ def health():
         "kafka": {
             "enabled": settings.kafka_enabled,
             "connected": kafka_worker.connected,
-            "processedEvents": kafka_worker.processed_count,
-            "duplicateEventsSkipped": kafka_worker.duplicate_count,
+            "processedOrderEvents": kafka_worker.processed_count,
+            "duplicateOrderEventsSkipped": kafka_worker.duplicate_count,
+            "marketTicksProcessed": kafka_worker.market_ticks_processed,
+            "marketAlertsEmitted": kafka_worker.market_alerts_emitted,
+            "marketDuplicatesSkipped": kafka_worker.market_duplicates_skipped,
             "lastError": kafka_worker.last_error,
         },
     }
+
+
+# ── Module A: Trading Risk & Fraud Detection ──────────────────────────
 
 
 @app.post("/api/v1/ai/assess-order")
@@ -238,59 +264,87 @@ def retrain_model():
     }
 
 
+# ── Module B1: Market Anomaly Detection ───────────────────────────────
+
+
+@app.post("/api/v1/ai/market/analyze")
+def analyze_market_tick(req: MarketTickRequest):
+    """Ingest a market price tick, run Z-score + volatility + Isolation Forest anomaly
+    detection, persist tick & alerts, and emit alerts to Kafka if anomalous.
+    """
+    result = market_detector.process_price_event(
+        symbol=req.symbol,
+        price=req.price,
+        volume=req.volume,
+        open_price=req.open,
+        high_price=req.high,
+        low_price=req.low,
+        event_id=req.eventId,
+        timestamp_iso=req.timestamp,
+    )
+    if not result.get("duplicate"):
+        for alert in result.get("alerts", []):
+            kafka_worker.publish_market_alert(alert)
+    return result
+
+
+@app.get("/api/v1/ai/market/anomalies")
+def list_market_anomalies(
+    symbol: Optional[str] = Query(default=None),
+    severity: Optional[str] = Query(default=None),
+    anomalyType: Optional[str] = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=500),
+):
+    return storage.list_market_alerts(
+        symbol=symbol, severity=severity, anomaly_type=anomalyType, limit=limit
+    )
+
+
+@app.get("/api/v1/ai/market/anomalies/{symbol}")
+def get_symbol_market_intelligence(symbol: str):
+    return market_detector.get_symbol_summary(symbol)
+
+
+# ── Module B2: Portfolio Intelligence ─────────────────────────────────
+
+
+@app.get("/api/v1/ai/portfolio/intelligence/{user_id}")
+def get_portfolio_intelligence(user_id: str):
+    """Fetch user portfolio directly from Portfolio Service and run Portfolio Intelligence."""
+    try:
+        upstream = portfolio_analyzer.fetch_from_services(user_id)
+    except requests.RequestException as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Unable to fetch portfolio from Portfolio Service: {exc}",
+        ) from exc
+
+    return portfolio_analyzer.analyze(
+        user_id=user_id,
+        cash_balance=upstream["cashBalance"],
+        total_invested=upstream["totalInvested"],
+        current_value=upstream["currentValue"],
+        holdings=upstream["holdings"],
+        data_source="PORTFOLIO_SERVICE",
+    )
+
+
 @app.post("/api/v1/ai/portfolio-insights")
 def portfolio_insights(req: PortfolioInsightsRequest):
-    holdings = req.holdings
-    total_holdings_val = sum(max(0.0, h.currentValue) for h in holdings)
-    total_equity = total_holdings_val + max(0.0, req.cashBalance)
+    """Analyze inline portfolio data or fetch live from Portfolio Service when holdings omitted."""
+    if req.holdings is None:
+        if not req.userId:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide either holdings or userId to fetch from Portfolio Service.",
+            )
+        return get_portfolio_intelligence(req.userId)
 
-    if not holdings or total_holdings_val <= 0:
-        return {
-            "diversificationScore": 0,
-            "concentrationRisk": "NONE",
-            "topHoldingSymbol": None,
-            "topHoldingWeightPct": 0.0,
-            "insights": ["No active equity positions yet. Cash reserve is 100% of account equity."],
-            "recommendations": ["Allocate across 3–5 uncorrelated tickers to reduce single-stock risk."],
-        }
-
-    weights = [
-        (h.symbol, (h.currentValue / total_holdings_val) * 100.0, h.pnlPercent)
-        for h in holdings
-    ]
-    weights.sort(key=lambda item: item[1], reverse=True)
-    top_symbol, top_weight, _ = weights[0]
-
-    hhi = sum((w / 100.0) ** 2 for _, w, _ in weights)
-    diversification_score = int(round((1.0 - hhi) * 100)) if len(weights) > 1 else 15
-
-    if top_weight >= 60.0:
-        conc_risk = "HIGH"
-    elif top_weight >= 35.0:
-        conc_risk = "MEDIUM"
-    else:
-        conc_risk = "LOW"
-
-    cash_pct = (req.cashBalance / total_equity) * 100.0 if total_equity > 0 else 0.0
-    insights = [
-        f"Largest position is {top_symbol} at {top_weight:.1f}% of invested holdings.",
-        f"Cash buffer stands at {cash_pct:.1f}% of total account equity (${req.cashBalance:,.2f}).",
-    ]
-    recommendations = []
-    if len(weights) < 3:
-        recommendations.append("Consider adding positions in additional symbols to improve diversification.")
-    if top_weight >= 50.0:
-        recommendations.append(f"Trim or hedge {top_symbol} exposure below 40% to mitigate single-name drawdown.")
-    if cash_pct < 10.0:
-        recommendations.append("Cash reserve is below 10%; keep dry powder available for volatility dips.")
-    if not recommendations:
-        recommendations.append("Portfolio allocation and cash buffer are well balanced.")
-
-    return {
-        "diversificationScore": diversification_score,
-        "concentrationRisk": conc_risk,
-        "topHoldingSymbol": top_symbol,
-        "topHoldingWeightPct": round(top_weight, 2),
-        "insights": insights,
-        "recommendations": recommendations,
-    }
+    return portfolio_analyzer.analyze(
+        user_id=req.userId,
+        cash_balance=req.cashBalance,
+        total_invested=req.totalInvested,
+        current_value=req.currentValue,
+        holdings=[h.model_dump() for h in req.holdings],
+        data_source="INLINE_PORTFOLIO",
+    )

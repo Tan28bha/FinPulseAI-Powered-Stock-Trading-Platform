@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 
 
 class RiskStorage:
-    """SQLite persistence for idempotent event tracking, user order history, and risk assessments."""
+    """SQLite persistence for Module A risk assessments and Module B market history & anomaly alerts."""
 
     def __init__(self, db_path: str):
         self.db_path = db_path
@@ -71,9 +71,56 @@ class RiskStorage:
                     ON risk_assessments (user_id, assessed_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_assessments_level_time
                     ON risk_assessments (risk_level, assessed_at DESC);
+
+                CREATE TABLE IF NOT EXISTS processed_market_events (
+                    event_id TEXT PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    processed_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS market_price_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_id TEXT UNIQUE NOT NULL,
+                    symbol TEXT NOT NULL,
+                    price REAL NOT NULL,
+                    volume REAL,
+                    open_price REAL,
+                    high_price REAL,
+                    low_price REAL,
+                    event_ts REAL NOT NULL,
+                    timestamp_iso TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_market_price_symbol_ts
+                    ON market_price_history (symbol, id DESC);
+
+                CREATE TABLE IF NOT EXISTS market_anomaly_alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    alert_id TEXT UNIQUE NOT NULL,
+                    event_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    anomaly_type TEXT NOT NULL,
+                    observed_price REAL NOT NULL,
+                    historical_baseline REAL NOT NULL,
+                    z_score REAL,
+                    deviation_pct REAL,
+                    observed_volume REAL,
+                    baseline_volume REAL,
+                    severity TEXT NOT NULL,
+                    timestamp_iso TEXT NOT NULL,
+                    explanation TEXT NOT NULL,
+                    metrics_json TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_market_alerts_symbol_time
+                    ON market_anomaly_alerts (symbol, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_market_alerts_sev_time
+                    ON market_anomaly_alerts (severity, id DESC);
                 """
             )
             conn.commit()
+
+    # ── Module A Methods ───────────────────────────────────────────────
 
     def get_assessment_by_event_or_order(
         self, event_id: Optional[str], order_id: Optional[str]
@@ -226,6 +273,131 @@ class RiskStorage:
             ).fetchall()
             return [json.loads(r["features_json"]) for r in rows]
 
+    # ── Module B1 Market Methods ───────────────────────────────────────
+
+    def is_market_event_processed(self, event_id: str) -> bool:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM processed_market_events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            return row is not None
+
+    def get_market_price_history(self, symbol: str, limit: int = 200) -> List[Dict[str, Any]]:
+        """Returns ticks in chronological order (oldest -> newest)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT event_id, symbol, price, volume, open_price, high_price, low_price, event_ts, timestamp_iso
+                FROM market_price_history
+                WHERE symbol = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (symbol.upper(), max(1, min(limit, 2000))),
+            ).fetchall()
+            return [dict(r) for r in reversed(rows)]
+
+    def save_market_tick_and_alerts(
+        self,
+        *,
+        event_id: str,
+        symbol: str,
+        price: float,
+        volume: Optional[float],
+        open_price: Optional[float],
+        high_price: Optional[float],
+        low_price: Optional[float],
+        event_ts: float,
+        timestamp_iso: str,
+        alerts: List[Dict[str, Any]],
+    ) -> bool:
+        """Persist market tick & generated anomaly alerts idempotently by event_id."""
+        with self._lock, self._connect() as conn:
+            if conn.execute(
+                "SELECT 1 FROM processed_market_events WHERE event_id = ?", (event_id,)
+            ).fetchone():
+                return False
+
+            conn.execute(
+                "INSERT INTO processed_market_events (event_id, symbol, processed_at) VALUES (?, ?, ?)",
+                (event_id, symbol.upper(), timestamp_iso),
+            )
+
+            conn.execute(
+                """
+                INSERT INTO market_price_history (
+                    event_id, symbol, price, volume, open_price, high_price, low_price, event_ts, timestamp_iso
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    symbol.upper(),
+                    float(price),
+                    float(volume) if volume is not None else None,
+                    float(open_price) if open_price is not None else None,
+                    float(high_price) if high_price is not None else None,
+                    float(low_price) if low_price is not None else None,
+                    float(event_ts),
+                    timestamp_iso,
+                ),
+            )
+
+            for alert in alerts:
+                conn.execute(
+                    """
+                    INSERT INTO market_anomaly_alerts (
+                        alert_id, event_id, symbol, anomaly_type, observed_price,
+                        historical_baseline, z_score, deviation_pct, observed_volume,
+                        baseline_volume, severity, timestamp_iso, explanation, metrics_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        alert["alertId"],
+                        event_id,
+                        alert["symbol"],
+                        alert["anomalyType"],
+                        alert["observedPrice"],
+                        alert["historicalBaseline"],
+                        alert.get("zScore"),
+                        alert.get("deviationPct"),
+                        alert.get("observedVolume"),
+                        alert.get("baselineVolume"),
+                        alert["severity"],
+                        alert["timestamp"],
+                        alert["explanation"],
+                        json.dumps(alert.get("metrics", {})),
+                    ),
+                )
+            conn.commit()
+            return True
+
+    def list_market_alerts(
+        self,
+        symbol: Optional[str] = None,
+        severity: Optional[str] = None,
+        anomaly_type: Optional[str] = None,
+        limit: int = 50,
+    ) -> List[Dict[str, Any]]:
+        clauses = []
+        params: List[Any] = []
+        if symbol:
+            clauses.append("symbol = ?")
+            params.append(symbol.upper())
+        if severity:
+            clauses.append("severity = ?")
+            params.append(severity.upper())
+        if anomaly_type:
+            clauses.append("anomaly_type = ?")
+            params.append(anomaly_type.upper())
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM market_anomaly_alerts {where_sql} ORDER BY id DESC LIMIT ?"
+        params.append(max(1, min(limit, 500)))
+
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            return [self._deserialize_market_alert(r) for r in rows]
+
     @staticmethod
     def _deserialize_assessment(row: sqlite3.Row) -> Dict[str, Any]:
         return {
@@ -247,4 +419,23 @@ class RiskStorage:
             "features": json.loads(row["features_json"]),
             "source": row["source"],
             "assessedAt": row["assessed_at"],
+        }
+
+    @staticmethod
+    def _deserialize_market_alert(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "alertId": row["alert_id"],
+            "eventId": row["event_id"],
+            "symbol": row["symbol"],
+            "anomalyType": row["anomaly_type"],
+            "observedPrice": row["observed_price"],
+            "historicalBaseline": row["historical_baseline"],
+            "zScore": row["z_score"],
+            "deviationPct": row["deviation_pct"],
+            "observedVolume": row["observed_volume"],
+            "baselineVolume": row["baseline_volume"],
+            "severity": row["severity"],
+            "timestamp": row["timestamp_iso"],
+            "explanation": row["explanation"],
+            "metrics": json.loads(row["metrics_json"]),
         }

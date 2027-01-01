@@ -1,5 +1,6 @@
 import type {
   AuthResponse,
+  MarketAnomalyAlert,
   NotificationItem,
   Order,
   OrderRequest,
@@ -166,6 +167,16 @@ export const api = {
   getRiskAssessments(userId: string, token: string) {
     return request<RiskAssessmentRecord[]>(
       `/api/v1/ai/assessments/user/${encodeURIComponent(userId)}`,
+      { method: 'GET' },
+      token
+    );
+  },
+
+  getMarketAnomalies(token: string, symbol?: string, limit = 15) {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (symbol) qs.set('symbol', symbol);
+    return request<MarketAnomalyAlert[]>(
+      `/api/v1/ai/market/anomalies?${qs.toString()}`,
       { method: 'GET' },
       token
     );
